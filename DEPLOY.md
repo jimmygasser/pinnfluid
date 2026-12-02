@@ -179,12 +179,43 @@ For stronger per-user enforcement, put the service behind an external HTTPS
 load balancer with Cloud Armor rate limiting or add authentication. That adds
 cost and complexity and is not required for the initial low-traffic beta.
 
+## Split front / GPU deployment (current production)
+
+Since v0.2.1 the public site runs as two Cloud Run services from the same image:
+
+| service | role | resources | access |
+|---|---|---|---|
+| `pinnfluid` (mapped to pinnfluid.ch) | front: page, result views, downloads | 4 vCPU, 8 GiB, no GPU, request-based billing, max 3 | public |
+| `pinnfluid-gpu` | DEM download, case build, predict and wind-rose jobs | 1 L4, 4 vCPU, 16 GiB, instance-based billing, max 1 | private (`roles/run.invoker` for the default compute service account) |
+
+The front is put in proxy mode by `PINN_WEBAPP_GPU_BACKEND_URL`. It forwards
+`POST /download_dem`, `/upload_dem`, `/build_inputs`, `/predict`,
+`/predict_rose` and well-formed `GET /job_status` requests to the GPU service
+with a Google ID token. Everything else is answered by the front, so crawlers
+and uptime checks never start the GPU. Both services mount the bucket
+`gs://pinnfluid-web-results` (Cloud Storage FUSE, `metadata-cache-ttl-secs=0`)
+at `/mnt/results` as `PINN_WEBAPP_RESULTS_DIR`. The bucket deletes objects
+after 14 days.
+
+To roll out a new image, update both services with `--image` only:
+
+```bash
+IMG=europe-west1-docker.pkg.dev/pinnfluid-web/pinnfluid/web:<version>
+gcloud run services update pinnfluid-gpu --region europe-west1 --image "$IMG"
+gcloud run services update pinnfluid --region europe-west1 --image "$IMG"
+```
+
+Do not recreate the domain mappings: the Google-managed certificates cannot
+renew behind the Cloudflare proxy, and Cloudflare therefore runs in SSL mode
+Full (not strict).
+
 ## Storage and cold starts
 
-The `/tmp` result store is ephemeral and consumes instance memory. Completed
-runs disappear whenever Cloud Run replaces or scales down the instance. This
-is acceptable for immediate downloads; persistent run history would require
-Cloud Storage and a job-state redesign.
+In the single-service setup, the `/tmp` result store is ephemeral and consumes
+instance memory, so completed runs disappear whenever Cloud Run scales the
+instance down. The split deployment above stores results in Cloud Storage
+instead. Files written there cannot change permissions or timestamps, so
+`results_io` copies file contents only.
 
 The first request after scale-to-zero includes container startup, Python imports,
 checkpoint loading, and model inference. Later requests on the same warm

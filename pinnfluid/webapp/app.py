@@ -114,6 +114,55 @@ def _safe_name(raw) -> str:
     return s
 
 
+# ---------------------------------------------------------------------------
+# Front/compute split (Cloud Run)
+# ---------------------------------------------------------------------------
+# When PINN_WEBAPP_GPU_BACKEND_URL is set, this process is the lightweight
+# CPU front: it serves the page, the result views and the downloads from the
+# shared RESULTS_DIR (a Cloud Storage mount) and forwards only the steps that
+# need the GPU instance's local state (DEM, case build, prediction jobs) to the
+# backend service. Crawlers and uptime checks then never wake the GPU.
+_GPU_BACKEND_URL = os.environ.get("PINN_WEBAPP_GPU_BACKEND_URL", "").strip().rstrip("/")
+_GPU_BACKEND_AUTH = os.environ.get("PINN_WEBAPP_GPU_BACKEND_AUTH", "1").strip().lower() not in ("0", "false", "no")
+_PROXY_POST_PATHS = frozenset({"/download_dem", "/upload_dem", "/build_inputs", "/predict", "/predict_rose"})
+_PROXY_TIMEOUT_S = 900
+_ID_TOKEN_CACHE: dict = {"token": None, "expires": 0.0}
+_ID_TOKEN_LOCK = threading.Lock()
+
+
+def _backend_id_token() -> Optional[str]:
+    """Google ID token for the private backend service (cached ~50 min)."""
+    if not _GPU_BACKEND_AUTH:
+        return None
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+    with _ID_TOKEN_LOCK:
+        if _ID_TOKEN_CACHE["token"] and time.time() < _ID_TOKEN_CACHE["expires"]:
+            return _ID_TOKEN_CACHE["token"]
+        token = google.oauth2.id_token.fetch_id_token(
+            google.auth.transport.requests.Request(), _GPU_BACKEND_URL)
+        _ID_TOKEN_CACHE.update(token=token, expires=time.time() + 50 * 60)
+        return token
+
+
+def _forward_to_backend(method: str, path: str, body: Optional[bytes], headers) -> tuple:
+    """Send one request to the compute backend; returns (status, body, response headers)."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(_GPU_BACKEND_URL + path, data=body, method=method)
+    for h in ("Content-Type", "Accept", "Accept-Language", "X-Forwarded-For"):
+        if headers.get(h):
+            req.add_header(h, headers[h])
+    token = _backend_id_token()
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=_PROXY_TIMEOUT_S) as resp:
+            return resp.status, resp.read(), dict(resp.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), dict(e.headers or {})
+
+
 _PLOTLY_JS_CACHE: Optional[bytes] = None
 
 
@@ -2600,7 +2649,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _proxy_to_backend(self, body: Optional[bytes]) -> None:
+        try:
+            status, data, rh = _forward_to_backend(self.command, self.path, body, self.headers)
+        except Exception as e:
+            print(f"[predict_web] compute backend unavailable: {e}", flush=True)
+            self._json({
+                "success": False,
+                "error": "the compute service is unavailable, please retry in a minute",
+            }, status=502)
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", rh.get("Content-Type", "application/json"))
+        if rh.get("Retry-After"):
+            self.send_header("Retry-After", rh["Retry-After"])
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _read_json_body(self) -> Optional[dict]:
+        raw = self._read_raw_body()
+        if raw is None:
+            return None
+        if not raw:
+            return {}
+        try:
+            payload = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._json({"success": False, "error": "request body must be valid JSON"}, status=400)
+            return None
+        if not isinstance(payload, dict):
+            self._json({"success": False, "error": "request JSON must be an object"}, status=400)
+            return None
+        return payload
+
+    def _read_raw_body(self) -> Optional[bytes]:
+        """Size-checked raw request body (None once an error response was sent)."""
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             self._json({
@@ -2629,21 +2713,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "error": f"request body exceeds the {max_bytes // (1024 * 1024)} MiB limit",
             }, status=413)
             return None
-        if length == 0:
-            return {}
-        raw = self.rfile.read(length)
+        raw = self.rfile.read(length) if length else b""
         if len(raw) != length:
             self._json({"success": False, "error": "incomplete request body"}, status=400)
             return None
-        try:
-            payload = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._json({"success": False, "error": "request body must be valid JSON"}, status=400)
-            return None
-        if not isinstance(payload, dict):
-            self._json({"success": False, "error": "request JSON must be an object"}, status=400)
-            return None
-        return payload
+        return raw
 
     def _admit_preparation(self) -> bool:
         ok, message, retry_after = _prep_admit()
@@ -2753,6 +2827,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/job_status":
             qs = parse_qs(urlparse(self.path).query)
             jid = unquote(qs.get("id", [""])[0]).strip()
+            if _GPU_BACKEND_URL:
+                # Only well-formed job ids are worth a backend round trip (and a GPU wake).
+                if not (8 <= len(jid) <= 64 and all(c.isalnum() or c in "-_" for c in jid)):
+                    self._json({"error": "unknown job", "state": "error"}, status=404)
+                else:
+                    self._proxy_to_backend(None)
+                return
             job = _job_get(jid)
             if job is None:
                 self._json({"error": "unknown job", "state": "error"}, status=404)
@@ -2948,6 +3029,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        if _GPU_BACKEND_URL:
+            if self.path not in _PROXY_POST_PATHS:
+                self.send_error(404)
+                return
+            raw = self._read_raw_body()
+            if raw is not None:
+                self._proxy_to_backend(raw)
+            return
         body = self._read_json_body()
         if body is None:
             return

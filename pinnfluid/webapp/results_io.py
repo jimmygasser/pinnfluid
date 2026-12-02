@@ -127,6 +127,20 @@ def _saved_case_tri(results_root: Path, domain_name: str) -> Path:
     return _saved_root(results_root, domain_name) / "case" / "triSurface"
 
 
+def _copy_tree_contents(src: Path, dst: Path) -> None:
+    """copytree without permission/timestamp copying.
+
+    RESULTS_DIR can be a Cloud Storage FUSE mount, where chmod/utime (used by
+    shutil.copy2 and copytree's copystat) fail with EPERM.
+    """
+    src = Path(src)
+    for root, _dirs, files in os.walk(src):
+        target = Path(dst) / Path(root).relative_to(src)
+        target.mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            shutil.copyfile(Path(root) / fname, target / fname)
+
+
 def _write_predicted_flow_npz(out_path: Path, pred_flow: np.ndarray, is_fluid: np.ndarray) -> None:
     out_path = Path(out_path)
     pf = np.where(np.isfinite(pred_flow), pred_flow, 0.0).astype(np.float32, copy=False)
@@ -164,7 +178,7 @@ def save_inputs_and_predictions(
     if saved_cfd.parent != saved_cfd:
         saved_cfd.parent.mkdir(parents=True, exist_ok=True)
     # `cfd_dir` is small (npz + json + a few MB of phi_wall). Mirror it whole.
-    shutil.copytree(cfd_dir, saved_cfd)
+    _copy_tree_contents(cfd_dir, saved_cfd)
 
     g_bundle = predict_out["bundle"]
     g_pred = predict_out["pred_flow"]
@@ -185,10 +199,10 @@ def save_inputs_and_predictions(
     for fname in ("ground.stl", "structure.stl", "transform.json", "domain_info.json"):
         src = src_tri / fname
         if src.exists():
-            shutil.copy2(src, saved_case_tri / fname)
+            shutil.copyfile(src, saved_case_tri / fname)
 
     if selection_path and Path(selection_path).exists():
-        shutil.copy2(selection_path, saved_root / "selection.json")
+        shutil.copyfile(selection_path, saved_root / "selection.json")
 
     from pressure_reference import (  # type: ignore
         PRESSURE_REFERENCE_CONVENTION,

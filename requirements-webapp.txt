@@ -14,3 +14,4 @@ matplotlib==3.9.2
 Pillow==11.0.0
 plotly==6.0.1
 PyYAML==6.0.2
+google-auth==2.38.0
